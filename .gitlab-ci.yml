@@ -1,0 +1,188 @@
+stages:
+- build  
+- push 
+- deploy
+
+variables: 
+  GRADLE_USER_HOME: "$CI_PROJECT_DIR/.gradle"
+
+# --------------------------
+# 1 Build full-stack (Angular + Spring Boot)
+# --------------------------
+build:
+  stage: build
+  tags:
+  - gradle8.14
+  rules:
+    - if: $CI_COMMIT_BRANCH == 'pre' || $CI_COMMIT_BRANCH == 'main'
+  before_script:
+    - apt update && apt install curl git -y
+
+    ### Install Node ###
+    - curl -fsSL https://deb.nodesource.com/setup_18.x | bash -
+    - apt install -y nodejs
+    - npm install -g @angular/cli@16
+
+  script:
+  # ---- FRONTEND ----
+    - echo "Building Angular..."
+    - cd frontend
+    - npm install
+    - ng build --configuration production
+    - cd ..
+
+    # ---- COPY FRONT → SPRING BOOT ----
+    - rm -rf backend/src/main/resources/static/*
+    - mkdir -p backend/src/main/resources/static
+    - cp -r frontend/dist/frontend/browser/* backend/src/main/resources/static/
+    - ls backend/src/main/resources/static/
+  #  Instalar init.gradle (equivalente al settings.xml de Maven)
+    - |
+      export INIT_GRADLE_LOCAL='allprojects {
+                repositories {
+                    // Repositorio Nexus privado
+                    maven {
+                        name = "proyecto-iass"
+                        url = "https://nexus.iass.es/repository/scap/"
+                        credentials {
+                            username = System.getenv("SERVICE_USER")
+                            password = System.getenv("PASSWORD")
+                        }
+                    }
+                    
+                    // Mirror de Nexus (public-group)
+                    maven {
+                        name = "nexus-iass"
+                        url = "https://nexus.iass.es/repository/public-group/"
+                        credentials {
+                            username = System.getenv("SERVICE_USER")
+                            password = System.getenv("PASSWORD")
+                        }
+                    }
+                    
+                    // Maven Central
+                    mavenCentral()
+                }
+            }'
+    - mkdir -p $GRADLE_USER_HOME
+    - echo "$INIT_GRADLE_LOCAL" > $GRADLE_USER_HOME/init.gradle
+    - cat $GRADLE_USER_HOME/init.gradle  # Verificar (opcional)
+
+    # ---- BACKEND BUILD ----
+    - echo "Building Spring Boot (WAR)..."
+    - cd backend
+    - chmod +x gradlew
+    - ./gradlew clean bootWar
+     # Vérifier si un JAR a été généré
+    - echo "Verification of WAR..."
+    - ls -la build/libs/
+    - if [ -z "$(ls -A build/libs/scap.war 2>/dev/null)" ]; then echo "❌ no WAR generated !"; exit 1; fi
+    - echo "✅ generated succefully."
+    - cd ..
+
+
+  artifacts:
+    paths:
+      - backend/build/libs/scap.war
+    expire_in: 2h
+
+
+# ----------------------------
+# 2) PUSH TO NEXUS (OPTIONNEL)
+# ----------------------------
+nexus push pre:
+  stage: push
+  tags:
+  - gradle8.14
+  rules:
+  - if: $CI_COMMIT_BRANCH == 'pre'
+  before_script:
+  - pwd
+  - ls -la backend/build/libs/
+  - export JAR_VERSION=$(grep -m1 "^version" build.gradle | cut -d"'" -f2)
+  script:
+    - curl -v -u $SERVICE_USER:$PASSWORD -X POST {$NEXUS_REPOSITORY} -F maven2.groupId=es.iass.scap -F maven2.artifactId=pre -F maven2.version=1.0.0 -F maven2.asset1=@backend/build/libs/scap.war -F maven2.asset1.extension=war
+
+
+# ----------------------------
+# 3) DEPLOY JAR (SSH + KERBEROS + SYSTEMCTL)
+# ----------------------------
+deploy:
+  stage: deploy
+  tags:
+    - gradle8.14
+  rules:
+    - if: $CI_COMMIT_BRANCH == "pre"
+    - if: $CI_COMMIT_BRANCH == "main"
+
+  before_script:
+    - apt update && apt install -y openssh-client
+    - mkdir -p ~/.ssh
+    - eval $(ssh-agent -s)
+    - echo "$SSH_PRIVATE_KEY" | tr -d '\r' | ssh-add -
+    # Añadimos la máquina de salto a known_hosts
+    - touch ~/.ssh/known_hosts
+    - ssh-keyscan -H "$IP_MAQUINA_SALTO" >> ~/.ssh/known_hosts
+  # copiar codigo de configuracion
+ 
+  script:
+    - echo "=== Verificando variables de configuración ==="
+    - echo "${SERVICE_USER}"
+    - echo "${USER_DOMAIN}"
+    - echo "${SERVER_PRE}"
+    #  PASO 1: Inicializar Kerberos
+    - echo "=== Inicializando token Kerberos ==="
+    - ssh ${SERVICE_USER}@${IP_MAQUINA_SALTO} "kinit -kt /home/svcDevops/svcDevops.keytab svcDevops@IASS.ES"
+    - ssh ${SERVICE_USER}@${IP_MAQUINA_SALTO} "klist"
+    
+    #  PASO 2: Verificar conexión
+    - echo "=== Verificando conexión al servidor ${SERVER_PRE} ==="
+    - ssh ${SERVICE_USER}@${IP_MAQUINA_SALTO} "ssh ${SERVICE_USER}${USER_DOMAIN}@${SERVER_PRE} 'hostname && pwd'"
+    
+    #  PASO 3: Transferir JAR a máquina de salto
+    - echo "=== Verificando que el JAR existe localmente ==="
+    - ls -lh backend/build/libs/scap.war
+    
+    - echo "=== Transfiriendo JAR a máquina de salto ==="
+    - scp backend/build/libs/scap.war ${SERVICE_USER}@${IP_MAQUINA_SALTO}:/home/${SERVICE_USER}/
+    
+    - echo "verificar JAR en máquina de salto ==="
+    - ssh ${SERVICE_USER}@${IP_MAQUINA_SALTO} "ls -lh /home/${SERVICE_USER}/scap.war"
+    
+    # Clonar repositorio de configuración (Scap Java conf)
+    - echo "Clonando configuraciones del entorno $env desde rama $configBranch..."
+    - rm -rf ../configuraciones
+    - mkdir -p ../configuraciones
+    - cd ../configuraciones
+    - git clone -b $CI_COMMIT_BRANCH https://${SERVICE_USER}:${PAT}@${CONFIG_REPOSITORY}
+    - cd scap-java-conf  # ⚠️ Ajustar al nombre real del directorio clonado
+    - ls -la
+    - echo "application.properties encontrado:"
+    - cat application.properties
+    - cd $CI_PROJECT_DIR
+
+
+    #  PASO 4: Transferir application.properties a máquina de salto
+    - echo "=== Verificando que application.properties existe ==="
+    - ls -lh ../configuraciones/scap-java-conf/application.properties 
+    
+    - echo "=== Transfiriendo application.properties ==="
+    - scp ../configuraciones/scap-java-conf/application.properties ${SERVICE_USER}@${IP_MAQUINA_SALTO}:/home/${SERVICE_USER}/ 
+    
+    - echo "verificar application.properties en máquina de salto ==="
+    - ssh ${SERVICE_USER}@${IP_MAQUINA_SALTO} "ls -lh /home/${SERVICE_USER}/application.properties" 
+    
+    #  PASO 5: Transferir JAR al servidor final
+    - echo "=== Transfiriendo JAR al servidor ${SERVER_PRE} ===" 
+    - ssh ${SERVICE_USER}@${IP_MAQUINA_SALTO} "scp scap.war ${SERVICE_USER}${USER_DOMAIN}@${SERVER_PRE}:/home/svcdevops@IASS.ES"
+    - echo "verificarJAR en servidor final ==="
+    - ssh ${SERVICE_USER}@${IP_MAQUINA_SALTO} "ssh ${SERVICE_USER}${USER_DOMAIN}@${SERVER_PRE} 'ls -lh /home/svcdevops@IASS.ES'"
+
+
+    #  PASO 7: Desplegar
+    - echo "=== Desplegando aplicación ==="
+  
+
+    - echo "=== Reiniciando Tomcat ===" 
+    - ssh ${SERVICE_USER}@${IP_MAQUINA_SALTO} "ssh ${SERVICE_USER}${USER_DOMAIN}@${SERVER_PRE} 'sudo docker restart scap-app'"
+  
